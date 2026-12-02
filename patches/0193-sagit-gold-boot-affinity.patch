@@ -1,0 +1,51 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -110,6 +110,8 @@
+ 		panic("SWEET CPU: PMI routing is not implemented");
+ 	}
+ 
++	/* Arm this CPU's startup handshake before publishing its driver. */
++	__atomic_store_n(&initialized, 0, __ATOMIC_RELAXED);
+ 	registerService();
+ 	__atomic_store_n(&sweet_cpus[cpu->cpu_id], this, __ATOMIC_RELEASE);
+ 	__atomic_add_fetch(&sweet_cpus_registered, 1, __ATOMIC_ACQ_REL);
+@@ -147,9 +149,13 @@
+ 		}
+ 		IOSleep(1);
+ 	}
+-	/* The supplied ADT has cpu0 as the boot CPU and ascending A55 nodes. */
+-	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
+-		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
++	/* The boot processor is logical CPU 0. Its affinity comes from the CPU. */
++	const ml_topology_cpu_t *boot_cpu = topology->boot_cpu;
++	const uint32_t boot_mpidr = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") &
++	    (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK));
++	if (boot_cpu->cpu_id != 0 || boot_cpu->phys_id != boot_mpidr) {
++		panic("SWEET CPU: boot logical=%u ADT affinity=0x%x current affinity=0x%x",
++		    boot_cpu->cpu_id, boot_cpu->phys_id, boot_mpidr);
+ 	}
+ 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+ 		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
+@@ -173,7 +179,7 @@
+ 	}
+ 	/* Publish exactly once, after every selected CPU has completed initCPU(). */
+ 	ml_cpu_init_completed();
+-	__atomic_load_n(&sweet_cpus[topology->boot_cpu->cpu_id], __ATOMIC_ACQUIRE)->cpusRunning();
++	__atomic_load_n(&sweet_cpus[boot_cpu->cpu_id], __ATOMIC_ACQUIRE)->cpusRunning();
+ 	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
+ 	ml_set_max_cpus(topology->max_cpu_id + 1);
+ 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
+@@ -235,9 +241,10 @@
+ kern_return_t
+ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ {
+-	const ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	const ml_topology_cpu_t *cpu = &topology->cpus[getCPUNumber()];
+ 	/* cpu_start() passes NULL,NULL: x20/x21 are set by LowResetVectorBase. */
+-	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0 ||
++	if (start_paddr != 0 || arg_paddr != 0 || cpu == topology->boot_cpu ||
+ 	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
+ 		panic("SWEET CPU: cpu=%u unsupported restart", getCPUNumber());
+ 	}

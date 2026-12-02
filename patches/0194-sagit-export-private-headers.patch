@@ -1,0 +1,11 @@
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -41,6 +41,8 @@
+ 	perfmon_arm64_regs.h \
+ 	proc_reg.h \
+ 	sweet_early.h \
++	sagit_boot_fb.h \
++	sagit_pan.h \
+ 	asm.h \
+ 	tlb.h \
+ 	pal_hibernate.h

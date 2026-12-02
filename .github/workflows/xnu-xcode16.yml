@@ -1,0 +1,100 @@
+name: XNU for SAGIT (XCODE 16)
+
+# Started by hand only. Compiles one kernel with Xcode 16.0. Makes no boot images.
+on: workflow_dispatch
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    name: kernel, Xcode 16.0, no KDK
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.0.app/Contents/Developer
+      MACOS_VERSION: "13.5"
+      KERNEL_CONFIG: DEVELOPMENT
+      ARCH_CONFIG: ARM64
+      MACHINE_CONFIG: SWEET
+      # Shown in the kernel's version line, so on the phone's screen too.
+      KERNEL_BUILDER: XCODE16
+      KERNEL_BUILD_OBJROOT: xnu-8796.141.3-XCODE16
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Check Xcode 16.0
+        run: |
+          xcodebuild -version
+          [ "$(xcodebuild -version | tr '\n' ' ')" = "Xcode 16.0 Build version 16A242d " ]
+          xcrun --find iig
+
+      - name: Set paths and tools
+        run: |
+          brew install bash
+          # build.sh wants these two commands to exist but must never use them here
+          mkdir "$RUNNER_TEMP/stubs" "$RUNNER_TEMP/out"
+          for t in xcodes gum; do
+            printf '#!/bin/sh\necho "FORBIDDEN DOWNLOAD: %s was called" >&2\nexit 1\n' "$t" > "$RUNNER_TEMP/stubs/$t"
+            chmod +x "$RUNNER_TEMP/stubs/$t"
+          done
+          for t in jq cmake ninja; do command -v "$t" || brew install "$t"; done
+          {
+            echo "SAGIT_REPO=$GITHUB_WORKSPACE"
+            echo "SAGIT_WORK=$RUNNER_TEMP/work"
+            echo "SAGIT_OUT=$RUNNER_TEMP/out"
+            echo "KDKROOT=$RUNNER_TEMP/no-kdk"
+            echo "RC_NONARCH_CFLAGS=-ffile-prefix-map=$HOME=/Users/builder"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch the pinned sources and add the patches
+        run: python3 -B scripts/prepare.py "$SAGIT_WORK"
+
+      - name: Block KDK downloads
+        run: bash scripts/kdk-guard.sh before
+
+      - name: Compile
+        env:
+          # Go on after an error, so one run shows every Xcode 16 problem. A kernel with errors is never linked.
+          MAKEFLAGS: -k
+        run: |
+          cd "$SAGIT_WORK"
+          PATH="$RUNNER_TEMP/stubs:$PATH" "$(brew --prefix)/bin/bash" build.sh > "$SAGIT_OUT/kernel-build.log" 2>&1 < /dev/null ||
+            { echo "build.sh failed"; tail -n 40 "$SAGIT_OUT/kernel-build.log" | cut -c1-400; exit 1; }
+
+      - name: Fail if a KDK was downloaded or used
+        if: always()
+        run: bash scripts/kdk-guard.sh after
+
+      - name: Check and pack the kernel
+        run: bash scripts/package.sh
+
+      - name: List the errors
+        if: failure()
+        run: |
+          python3 scripts/summarize-errors.py "$SAGIT_OUT/kernel-build.log" | tee "$SAGIT_OUT/ERRORS-XCODE16.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$SAGIT_OUT/ERRORS-XCODE16.md"
+          gzip -9c "$SAGIT_OUT/kernel-build.log" > "$SAGIT_OUT/kernel-build-XCODE16-FAILED.log.gz"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sagit-XCODE16-kernel
+          path: ${{ runner.temp }}/out/sagit-XCODE16-kernel
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: sagit-XCODE16-FAILED-log
+          path: |
+            ${{ runner.temp }}/out/ERRORS-XCODE16.md
+            ${{ runner.temp }}/out/kernel-build-XCODE16-FAILED.log.gz
+          if-no-files-found: warn
+          retention-days: 30

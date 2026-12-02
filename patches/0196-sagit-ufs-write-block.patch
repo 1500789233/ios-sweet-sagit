@@ -1,0 +1,88 @@
+SAGIT: block every UFS write in the driver at compile time.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -14,9 +14,11 @@
+  * a 1 MiB bounce buffer); the host is not cache coherent, so caches are
+  * cleaned/invalidated around each command.
+  *
+- * Writes are refused unless boot-arg ufsrw=1 is set. Every write is checked
+- * against the partition bounds again right before it is issued, so nothing
+- * outside the named partition can be written.
++ * SAGIT: writes are blocked at compile time (SAGIT_UFS_WRITE_BLOCK). Boot-arg
++ * ufsrw=1 is ignored, and sagit_ufs_gate() re-reads every finished request
++ * right before the only doorbell write and refuses anything but TEST UNIT
++ * READY and READ(10). The driver has no code for query, task management or
++ * UIC requests.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -72,6 +74,8 @@
+ #define HCS_UTRLRDY     (1u << 1)
+ #define CAP_64AS        (1u << 24)              /* 64-bit DMA addressing */
+ 
++#define SAGIT_UFS_WRITE_BLOCK 1
++
+ #define UFS_BLOCK       4096u
+ #define BOUNCE_SIZE     (1u << 20)
+ #define PRDT_CHUNK      (256u << 10)            /* PRDT byte count field: 18 bits */
+@@ -145,6 +149,33 @@
+ }
+ 
+ /*
++ * SAGIT write block: judge the request the controller is about to fetch, not
++ * the caller's intent. Only a COMMAND UPIU, with no data or data-in, for an
++ * allowed opcode may reach the doorbell.
++ */
++static bool
++sagit_ufs_gate(void)
++{
++#if SAGIT_UFS_WRITE_BLOCK
++	const volatile struct utrd *utrd = (const volatile struct utrd *)(su.dma + DMA_UTRL);
++	const volatile struct ucd *ucd = (const volatile struct ucd *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
++	uint32_t dw0 = utrd->dw0, dir = (dw0 >> 25) & 3;
++	uint8_t type = ucd->cmd[0], flags = ucd->cmd[1], op = ucd->cmd[16];
++
++	if ((op != 0x00 && op != 0x28) || type != 0x01 ||
++	    (flags != 0x00 && flags != 0x40) || (dir != 0 && dir != 2) ||
++	    (dw0 >> 28) != 1 || utrd->ucdba != (uint32_t)ucd_pa ||
++	    utrd->ucdbau != (uint32_t)(ucd_pa >> 32)) {
++		printf("SWEET UFS: WRITE BLOCK refused op 0x%02x type 0x%02x flags 0x%02x dir %u, not sent\n",
++		    op, type, flags, dir);
++		return false;
++	}
++#endif
++	return true;
++}
++
++/*
+  * One SCSI command in slot 0, data (if any) to/from the bounce buffer
+  * (to the device when write is set). Returns 0 or an errno.
+  */
+@@ -207,6 +238,9 @@
+ 	}
+ 	__builtin_arm_dsb(0xf);
+ 
++	if (!sagit_ufs_gate()) {
++		return EPERM;
++	}
+ 	ufs_wr(REG_UTRLDBR, 1);
+ 	uint64_t deadline;
+ 	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
+@@ -652,7 +686,14 @@
+ 	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
+ 	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
+ 	/* Only now, with the partition bounds known, can writes be allowed. */
++#if SAGIT_UFS_WRITE_BLOCK
++	if (rw != 0) {
++		printf("SWEET UFS: ufsrw ignored, this kernel is built with the write block\n");
++	}
++	su.writable = false;
++#else
+ 	su.writable = (rw != 0);
++#endif
+ 	su.ready = true;
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,

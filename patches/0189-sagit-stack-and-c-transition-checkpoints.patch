@@ -1,0 +1,22 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -648,6 +648,9 @@
+ 	sub		x0, x0, x23
+ 	msr		SPSel, #0							// Set SP_EL0 to interrupt stack
+ 	mov		sp, x0
++#if defined(SWEET)
++	sagit_boot_bar x20, 11, 0xff00b0ff	// sky blue: virtual stack registers selected
++#endif
+ 
+ 	// Load address to the C init routine into link register
+ 	adrp	lr, EXT(arm_init)@page
+@@ -984,6 +987,9 @@
+ 	// If x21 != 0, we're doing a warm reset, so we need to trampoline to the kernel pmap.
+ 	cbnz	x21, Ltrampoline
+ 
++#if defined(SWEET)
++	sagit_boot_bar x20, 12, 0xffb0ff40	// lime: post-MMU CPU setup completed
++#endif
+ 	// Set KVA of boot args as first arg
+ 	add		x0, x20, x22
+ 	sub		x0, x0, x23

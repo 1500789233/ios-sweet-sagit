@@ -1,0 +1,80 @@
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -23,7 +23,6 @@
+ SECURITY_READ_ONLY_LATE(uint32_t) sweet_vtimer_intid = SWEET_VTIMER_INTID;
+ /* Redistributor frame stride, ADT gic "redistributor-stride" (Pixel 1: 0x40000). */
+ SECURITY_READ_ONLY_LATE(static uint32_t) sweet_gicr_stride = GICR_PE_SIZE;
+-SECURITY_READ_ONLY_LATE(static bool) sagit_gic_hardened;
+ #define GICR_STRIDE sweet_gicr_stride
+ #else
+ #define GICR_STRIDE GICR_PE_SIZE
+@@ -222,10 +221,6 @@
+ 		}
+ 
+ #if defined(SWEET)
+-		/* Read only on the boot CPU, before the GIC and RO-late lockdown. */
+-		int hardened = 0;
+-		PE_parse_boot_argn("sagit_gic", &hardened, sizeof(hardened));
+-		sagit_gic_hardened = hardened == 1;
+ 		void const *timer_prop;
+ 		unsigned int timer_size;
+ 		if (SecureDTGetProperty(entry, "virtual-timer-intid", &timer_prop, &timer_size) == kSuccess) {
+@@ -274,11 +269,10 @@
+ 
+ 		gicr_size = gicr_size_prop;
+ #if defined(SWEET)
+-		if (sagit_gic_hardened) {
+-			sagit_gicd_prepare();
+-			kprintf("SAGIT GIC: ordered distributor setup, timer INTID %u\n",
+-			    sweet_vtimer_intid);
+-		}
++		/* SAGIT Gold uses the ordered setup for every boot. */
++		sagit_gicd_prepare();
++		kprintf("SAGIT GIC: ordered distributor setup, timer INTID %u\n",
++		    sweet_vtimer_intid);
+ #endif
+ 	}
+ 
+@@ -289,9 +283,7 @@
+ 	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
+ 	uint32_t sleep_bits = GICR_WAKER_CHILDRENASLEEP;
+ #if defined(SWEET)
+-	if (sagit_gic_hardened) {
+-		sleep_bits |= GICR_WAKER_PROCESSORSLEEP;
+-	}
++	sleep_bits |= GICR_WAKER_PROCESSORSLEEP;
+ #endif
+ 	if (gicr_waker & sleep_bits) {
+ 		gicr_waker &= ~GICR_WAKER_PROCESSORSLEEP;
+@@ -336,7 +328,7 @@
+ 	__builtin_arm_isb(ISB_SY);
+ 
+ #if defined(SWEET)
+-	if (sagit_gic_hardened && !(__builtin_arm_rsr64("ICC_SRE_EL1") & ICC_SRE_SRE)) {
++	if (!(__builtin_arm_rsr64("ICC_SRE_EL1") & ICC_SRE_SRE)) {
+ 		panic("SAGIT GIC: EL1 system-register interface unavailable");
+ 	}
+ 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
+@@ -352,18 +344,10 @@
+ 	__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);
+ 
+ #if defined(SWEET)
+-	if (sagit_gic_hardened) {
+-		if (boot_cpu) {
+-			gicd_write32(GICD_CTLR, gicd_read32(GICD_CTLR) |
+-			    GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1);
+-			sagit_gicd_sync();
+-		}
+-	} else {
+-		// Preserve the friend image's single-write setup for control boots.
+-		uint32_t gicd_ctlr = gicd_read32(GICD_CTLR);
+-		gicd_ctlr |= GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1;
+-		gicd_write32(GICD_CTLR, gicd_ctlr);
+-		sweet_gicd_rwp();
++	if (boot_cpu) {
++		gicd_write32(GICD_CTLR, gicd_read32(GICD_CTLR) |
++		    GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1);
++		sagit_gicd_sync();
+ 	}
+ 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
+ 	__builtin_arm_isb(ISB_SY);

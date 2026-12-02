@@ -1,0 +1,109 @@
+--- a/osfmk/arm64/sagit_boot_fb.h
++++ b/osfmk/arm64/sagit_boot_fb.h
+@@ -11,5 +11,7 @@
+ #define SAGIT_BOOT_FB_CELL       80
+ #define SAGIT_BOOT_FB_BAR_W      64
+ #define SAGIT_BOOT_FB_BAR_H      16
++/* Private bit in ARM64 boot_args.bootFlags, set by the SAGIT shim. */
++#define SAGIT_BOOT_FB_INHERITED_BIT 63
+ 
+ #endif /* _ARM64_SAGIT_BOOT_FB_H_ */
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -573,6 +573,8 @@
+ 	subs	x3, x3, #1
+ 	b.ne	Lsagit_entry_row
+ 	dsb		sy
++	ldr		x0, [x20, BA_BOOT_FLAGS]
++	tbnz		x0, #SAGIT_BOOT_FB_INHERITED_BIT, Lsagit_entry_done
+ 	MOV64	x0, 0x0c902014
+ 	ldr		w1, [x0]
+ 	tbz		w1, #17, Lsagit_entry_done
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -27,6 +27,10 @@
+ #include <pexpert/arm64/board_config.h>
+ #include <arm64/proc_reg.h>
+ #include <arm64/sweet_early.h>
++#if defined(SWEET)
++#include <arm64/sagit_boot_fb.h>
++#include <pexpert/arm64/boot.h>
++#endif
+ #include <pexpert/arm/protos.h>
+ #include <kern/sched_prim.h>
+ #if HIBERNATION
+@@ -739,6 +743,15 @@
+ void sweet_fbcon_flip(uint64_t pa, uint32_t stride);
+ void sweet_fbcon_blank(bool blank);
+ bool sweet_fbcon_dcs(uint8_t cmd, uint8_t param);
++bool sweet_fbcon_inherited(void);
++
++bool
++sweet_fbcon_inherited(void)
++{
++	const boot_args *args = PE_state.bootArgs;
++	return args != NULL &&
++	       (args->bootFlags & (UINT64_C(1) << SAGIT_BOOT_FB_INHERITED_BIT)) != 0;
++}
+ 
+ static void
+ fbcon_clear_row(uint32_t row)
+@@ -940,6 +953,9 @@
+ sweet_fbcon_kick(bool force)
+ {
+ 	if (fbcon_kickoff == NULL) {
++		if (sweet_fbcon_inherited()) {
++			__builtin_arm_dsb(DSB_SY);
++		}
+ 		return;
+ 	}
+ 	while (!fbcon_try_kick() && force) {
+@@ -1047,7 +1063,8 @@
+ 	}
+ 	sweet_early_mark(17, "fbcon config read; mapping");
+ 	uint64_t const *kick;
+-	if (SecureDTGetProperty(entry, "kickoff-reg", (void const **)&kick, &size) == kSuccess && size == 8) {
++	if (!sweet_fbcon_inherited() &&
++	    SecureDTGetProperty(entry, "kickoff-reg", (void const **)&kick, &size) == kSuccess && size == 8) {
+ 		vm_offset_t page = ml_io_map(trunc_page_64(*kick), PAGE_SIZE);
+ 		if (page != 0) {
+ 			fbcon_kickoff = (volatile uint32_t *)(page + (*kick & PAGE_MASK));
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -94,6 +94,7 @@
+ #define SWEET_FB_P1_DOT_PITCH           326
+ 
+ extern "C" void sweet_fbcon_kick(bool force);           /* pexpert/arm/pe_serial.c */
++extern "C" bool sweet_fbcon_inherited(void);
+ extern "C" void sweet_fbcon_flip(uint64_t pa, uint32_t stride);
+ extern "C" void sweet_fbcon_blank(bool blank);
+ extern "C" bool sweet_fbcon_dcs(uint8_t cmd, uint8_t param);
+@@ -445,6 +446,9 @@
+ 		}
+ 	}
+ 	PE_parse_boot_argn("sweetbl", &bl_on, sizeof(bl_on));
++	if (sweet_fbcon_inherited()) {
++		bl_on = 0;
++	}
+ 	AppleARMBacklight *bl = bl_on ? OSTypeAlloc(AppleARMBacklight) : NULL;
+ 	if (bl != NULL && bl->init() && bl->attach(this) && !bl->startBacklight()) {
+ 		IOLog("SWEET BL: setup failed\n");
+@@ -575,6 +579,9 @@
+ bool
+ AppleCLCD::gpuStart(void)
+ {
++	if (sweet_fbcon_inherited()) {
++		return false;
++	}
+ 	int on = 1;
+ 	PE_parse_boot_argn("sweetfb_gpu", &on, sizeof(on));
+ 	fGpuStride = (fPanelW * 4 + 63) & ~63u;
+@@ -978,6 +985,8 @@
+ 	} else if (fScaled) {
+ 		sweet_fbcon_kick(true);
+ 		fGpuBack ^= fGpuTest;
++	} else if (sweet_fbcon_inherited()) {
++		sweet_fbcon_kick(false); /* Publish CPU writes to firmware scanout. */
+ 	}
+ }
+ 

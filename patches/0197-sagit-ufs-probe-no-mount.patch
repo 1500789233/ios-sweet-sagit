@@ -1,0 +1,118 @@
+SAGIT: boot-arg sagit_ufs=1 reads the GPT with the kernel driver. No device node, no mount.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -424,6 +424,36 @@
+ 	return 0;
+ }
+ 
++/* Check the whole GPT read through this driver's DMA and cache handling. */
++static int
++sagit_ufs_check_gpt(void)
++{
++	uint8_t *b = (uint8_t *)(su.dma + DMA_BOUNCE);
++	uint32_t hsize, hcrc, nent, esz, ecrc;
++	uint64_t entry_lba;
++
++	int error = ufs_read_blocks(1, 1);
++	if (error) {
++		return error;
++	}
++	memcpy(&hsize, b + 12, 4);
++	memcpy(&hcrc, b + 16, 4);
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	memcpy(&ecrc, b + 88, 4);
++	bzero(b + 16, 4);                       /* the header CRC excludes itself */
++	if (memcmp(b, "EFI PART", 8) != 0 || hsize < 92 || hsize > UFS_BLOCK ||
++	    crc32(0, b, hsize) != hcrc || esz != 128 || nent == 0 || nent > BOUNCE_SIZE / 128) {
++		return EBADMSG;
++	}
++	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	if (error) {
++		return error;
++	}
++	return crc32(0, b, nent * esz) == ecrc ? 0 : EBADMSG;
++}
++
+ static int
+ sweet_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+ {
+@@ -621,7 +651,7 @@
+ };
+ 
+ static int
+-sweet_ufs_init(void)
++sweet_ufs_init(bool probe_only)
+ {
+ 	DTEntry node;
+ 	uintptr_t const *reg = NULL;
+@@ -669,9 +699,18 @@
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
++	if (!error && probe_only) {
++		error = sagit_ufs_check_gpt();
++	}
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	if (error) {
+ 		return error;
++	}
++	if (probe_only) {
++		/* No block device is created, so nothing can be opened or mounted. */
++		printf("SAGIT UFS PROBE: host cap 0x%x, \"%s\" first block 0x%llx, %llu MiB, DMA at 0x%llx\n",
++		    ufs_rd(REG_CAP), want, su.first_block, su.nblocks * UFS_BLOCK >> 20, su.dma_pa);
++		return 0;
+ 	}
+ 
+ 	su.bmajor = bdevsw_add(-1, &sweet_ufs_bdevsw);
+@@ -867,7 +906,7 @@
+ sweet_ufs_rootdev(dev_t *dev)
+ {
+ 	if (!su.ready) {
+-		int error = sweet_ufs_init();
++		int error = sweet_ufs_init(false);
+ 		if (error) {
+ 			return error;
+ 		}
+@@ -875,4 +914,21 @@
+ 	*dev = su.bdev;
+ 	return 0;
+ }
++
++/*
++ * Boot-arg sagit_ufs=1 with any other root (IOFindBSDRoot): read the GPT with
++ * this driver and report. Creates no device, mounts nothing, starts no other
++ * SWEET driver, and never panics on failure.
++ */
++void sagit_ufs_probe(void);
++
++void
++sagit_ufs_probe(void)
++{
++	int error = sweet_ufs_init(true);
++
++	printf("SAGIT UFS PROBE: %s (%d), write block %s\n",
++	    error ? "FAILED" : "KERNEL READ WORKS, GPT CRCs OK", error,
++	    SAGIT_UFS_WRITE_BLOCK ? "ON" : "OFF");
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -782,6 +782,13 @@
+ 		*oflags = 0;
+ 		goto iofrootx;
+ 	}
++	{
++		uint32_t sagit_ufs = 0;
++		if (PE_parse_boot_argn("sagit_ufs", &sagit_ufs, sizeof(sagit_ufs)) && sagit_ufs == 1) {
++			extern void sagit_ufs_probe(void);
++			sagit_ufs_probe();
++		}
++	}
+ #endif
+ 
+ //

@@ -1,0 +1,22 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -518,14 +518,17 @@
+ 	 * Stage 0, MMU off: append a line to the pstore console record the
+ 	 * shim started (layout in sweet_early.c), no stack or page tables.
+ 	 */
+-	/* SAGIT entry proof, boot_args Video base at offset 40. */
++	/* SAGIT entry proof. Video base/stride/depth at offsets 40/56/80. */
+ 	ldr		x0, [x20, #40]
+ 	ldr		x4, [x20, #56]
++	ldr		x6, [x20, #80]
++	lsr		x6, x6, #3
++	lsl		x6, x6, #6			// 64 pixels times bytes per pixel
+ 	mov		w1, #0xff
+ 	mov		x3, #16
+ Lsagit_entry_row:
+ 	mov		x5, x0
+-	mov		x2, #192
++	mov		x2, x6
+ Lsagit_entry_pixel:
+ 	strb	w1, [x5], #1
+ 	subs	x2, x2, #1
