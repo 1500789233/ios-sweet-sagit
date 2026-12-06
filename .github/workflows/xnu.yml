@@ -1,0 +1,94 @@
+name: xnu-sagit
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_config:
+        description: RELEASE / DEVELOPMENT / DEBUG
+        default: DEVELOPMENT
+      machine_config:
+        description: xnu MACHINE_CONFIG
+        default: SAGIT
+      keep_going:
+        description: make -k (collect all compile errors in one run)
+        default: "true"
+  push:
+    branches: [main]
+    paths:
+      - "patches/**"
+      - ".github/workflows/xnu.yml"
+
+concurrency:
+  group: xnu-sagit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+  DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+  MACOS_VERSION: "13.5"
+  KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
+  MACHINE_CONFIG: ${{ inputs.machine_config || 'SAGIT' }}
+
+jobs:
+  build:
+    # macos-14 ships Xcode 15.x, whose iig matches the xnu-8796 IORPC ABI.
+    runs-on: macos-14
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch build harness and stage the sagit patch
+        run: |
+          set -euo pipefail
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
+          git -C dxb checkout -q FETCH_HEAD
+          # libfirehose_kernel is built arm64e only; we need plain arm64 too.
+          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
+          grep -c 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh
+          # build.sh applies every patches/*.patch to the xnu tree it fetches.
+          mkdir -p dxb/patches
+          cp patches/sagit-port.patch dxb/patches/
+          ls -lh dxb/patches/
+
+      - name: Deps
+        run: |
+          brew install jq gum bash cmake ninja
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes
+          sw_vers
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --find iig
+
+      - name: Build
+        working-directory: dxb
+        env:
+          MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee build.log
+          echo "--- error summary ---"
+          grep -cE 'error:' build.log || true
+          tail -40 build.log
+
+      - name: Report artifacts
+        if: always()
+        run: |
+          echo "=== kernels produced ==="
+          find dxb/build -maxdepth 4 -name 'kernel.*' -type f 2>/dev/null | head -20
+          ls -lh dxb/build/*/kernel.* 2>/dev/null | head
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sagit-build
+          path: |
+            dxb/build.log
+            dxb/build/**/kernel.development.*
+            dxb/build/**/kernel.release.*
+            dxb/build/**/mach.development.*
+          retention-days: 14
+          if-no-files-found: warn
